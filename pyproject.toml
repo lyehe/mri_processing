@@ -1,0 +1,36 @@
+[project]
+name = "mri-processing"
+version = "0.1.0"
+description = "DICOM loading and visualization tools for MRI processing"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "napari[all]>=0.5.0",
+    "pydicom>=2.4.0",
+    "numpy>=1.26.0",
+    "tyro>=0.8.0",
+    "scipy>=1.11.0",
+    "pyyaml>=6.0.3",
+    "scikit-image>=0.22.0",
+    "open3d>=0.18.0",
+]
+
+[project.scripts]
+view-dicom = "mri_processing.scripts.view_dicom:cli"
+view-all = "mri_processing.scripts.view_all:cli"
+view-organized = "mri_processing.scripts.view_organized:cli"
+view-aligned = "mri_processing.scripts.view_aligned:cli"
+view-organized-aligned = "mri_processing.scripts.view_organized_aligned:cli"
+organize-series = "mri_processing.scripts.organize_series:cli"
+extract-mesh = "mri_processing.scripts.extract_mesh:cli"
+reorganize-dicom = "mri_processing.scripts.reorganize_dicom:cli"
+
+[tool.uv]
+package = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatchling.build.targets.wheel]
+packages = ["src/mri_processing"]
