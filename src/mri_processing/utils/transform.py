@@ -60,7 +60,7 @@ def compute_axis_transform(metadata: dict[str, Any]) -> tuple[tuple[int, int, in
         sign = orientation_matrix[world_axis, array_axis]
         flip_flags.append(1 if sign > 0 else -1)
     
-    logger.info(f"Axis mapping computed:")
+    logger.info("Axis mapping computed:")
     logger.info(f"  R (X+) from array axis {axis_order[0]}, flip={'yes' if flip_flags[0]<0 else 'no'}")
     logger.info(f"  A (Y+) from array axis {axis_order[1]}, flip={'yes' if flip_flags[1]<0 else 'no'}")
     logger.info(f"  S (Z+) from array axis {axis_order[2]}, flip={'yes' if flip_flags[2]<0 else 'no'}")
@@ -246,12 +246,12 @@ def align_volume_to_canonical(
     # User wants: head up, nose right
     # So we need: height=Superior(head), width=Anterior(nose), depth=Right
     # That means: from RAS (X,Y,Z) we need transpose (1, 2, 0) to get (Y, Z, X)
-    logger.info(f"  Transposing from RAS (X,Y,Z) to Napari order (Y,Z,X)...")
+    logger.info("  Transposing from RAS (X,Y,Z) to Napari order (Y,Z,X)...")
     reoriented_volume = np.transpose(reoriented_volume, (1, 2, 0))
     logger.info(f"  Final shape for Napari: {reoriented_volume.shape}")
-    logger.info(f"    Napari axis 0 (depth) = RAS Y (Anterior/nose direction)")
-    logger.info(f"    Napari axis 1 (height/UP) = RAS Z (Superior/head UP)")
-    logger.info(f"    Napari axis 2 (width/RIGHT) = RAS X (Right side)")
+    logger.info("    Napari axis 0 (depth) = RAS Y (Anterior/nose direction)")
+    logger.info("    Napari axis 1 (height/UP) = RAS Z (Superior/head UP)")
+    logger.info("    Napari axis 2 (width/RIGHT) = RAS X (Right side)")
     
     # Compute scale (voxel spacing) after reorientation
     # Need to reorder the spacing values to match the new axis order

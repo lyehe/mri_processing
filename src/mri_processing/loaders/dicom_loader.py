@@ -1,225 +1,486 @@
-"""DICOM loader with parallel processing and metadata extraction."""
+"""Refactored DICOM loader following SOLID principles."""
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import pydicom
 from pydicom.dataset import FileDataset
+
 from mri_processing.logging_config import get_logger
 
 logger = get_logger(__name__)
 
 
-def resolve_dicom_directory(directory: Path) -> Path:
-    """Resolve the actual DICOM directory, checking for dicom subdirectory.
+class DicomFileReaderProtocol(Protocol):
+    """Protocol for DICOM file readers.
     
-    If a 'dicom' subdirectory exists within the given directory, return that path.
-    Otherwise, return the original directory path.
+    Dependency Inversion Principle: Depend on abstractions.
+    """
+
+    def read_file(self, filepath: Path) -> tuple[FileDataset | None, np.ndarray | None]:
+        """Read a DICOM file.
+        
+        :param filepath: Path to DICOM file
+        :return: Tuple of (dataset, pixel_array)
+        """
+        ...
+
+
+class DicomFileReader:
+    """Reads individual DICOM files.
+    
+    Single Responsibility: Handle DICOM file I/O.
+    """
+
+    def read_file(self, filepath: Path) -> tuple[FileDataset | None, np.ndarray | None]:
+        """Read a DICOM file and return dataset and pixel array.
+        
+        :param filepath: Path to DICOM file
+        :return: Tuple of (dataset, pixel_array) or (None, None) on error
+        """
+        try:
+            ds = pydicom.dcmread(str(filepath))
+            pixel_array = ds.pixel_array
+            return ds, pixel_array
+        except Exception as e:
+            logger.warning(f"Error loading {filepath.name}: {e}")
+            return None, None
+
+
+class DicomSeriesSorter:
+    """Sorts DICOM slices into correct order.
+    
+    Single Responsibility: Sort DICOM slices by position/instance number.
+    """
+
+    def get_sort_key(self, dataset: FileDataset) -> float:
+        """Get sorting key for a DICOM dataset.
+        
+        :param dataset: DICOM dataset
+        :return: Sort key value
+        """
+        if hasattr(dataset, "InstanceNumber") and dataset.InstanceNumber is not None:
+            return float(dataset.InstanceNumber)
+        
+        if hasattr(dataset, "SliceLocation") and dataset.SliceLocation is not None:
+            return float(dataset.SliceLocation)
+        
+        if hasattr(dataset, "ImagePositionPatient") and dataset.ImagePositionPatient is not None:
+            return float(dataset.ImagePositionPatient[2])
+        
+        return 0.0
+
+    def sort_slices(
+        self,
+        slices_data: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Sort DICOM slices by position.
+        
+        :param slices_data: List of slice dictionaries
+        :return: Sorted list
+        """
+        return sorted(slices_data, key=lambda item: self.get_sort_key(item["dataset"]))
+
+
+class ShapeFilter:
+    """Filters DICOM slices by shape consistency.
+    
+    Single Responsibility: Handle shape filtering and validation.
+    """
+
+    def analyze_shapes(
+        self,
+        slices_data: list[dict[str, Any]]
+    ) -> dict[tuple[int, ...], int]:
+        """Analyze shapes in slice data.
+        
+        :param slices_data: List of slice dictionaries
+        :return: Dictionary mapping shapes to counts
+        """
+        shapes: dict[tuple[int, ...], int] = {}
+        for item in slices_data:
+            shape = item["pixel_array"].shape
+            shapes[shape] = shapes.get(shape, 0) + 1
+        return shapes
+
+    def find_most_common_shape(
+        self,
+        shape_counts: dict[tuple[int, ...], int]
+    ) -> tuple[int, ...] | None:
+        """Find the most common shape.
+        
+        :param shape_counts: Dictionary mapping shapes to counts
+        :return: Most common shape or None
+        """
+        if not shape_counts:
+            return None
+        return max(shape_counts.items(), key=lambda x: x[1])[0]
+
+    def filter_by_shape(
+        self,
+        slices_data: list[dict[str, Any]],
+        target_shape: tuple[int, ...]
+    ) -> list[dict[str, Any]]:
+        """Filter slices to only include target shape.
+        
+        :param slices_data: List of slice dictionaries
+        :param target_shape: Target shape to keep
+        :return: Filtered list
+        """
+        return [
+            item for item in slices_data
+            if item["pixel_array"].shape == target_shape
+        ]
+
+    def apply_shape_filtering(
+        self,
+        slices_data: list[dict[str, Any]],
+        verbose: bool = True
+    ) -> list[dict[str, Any]]:
+        """Apply shape filtering if needed.
+        
+        :param slices_data: List of slice dictionaries
+        :param verbose: Whether to log information
+        :return: Filtered list
+        """
+        shape_counts = self.analyze_shapes(slices_data)
+        
+        if len(shape_counts) <= 1:
+            return slices_data
+
+        most_common_shape = self.find_most_common_shape(shape_counts)
+        if most_common_shape is None:
+            return slices_data
+
+        if verbose:
+            logger.info(f"Found {len(shape_counts)} different image shapes:")
+            for shape, count in sorted(shape_counts.items(), key=lambda x: -x[1]):
+                logger.info(f"  {shape}: {count} files")
+            logger.info(f"Using most common shape: {most_common_shape}")
+
+        filtered = self.filter_by_shape(slices_data, most_common_shape)
+
+        if verbose:
+            skipped = len(slices_data) - len(filtered)
+            if skipped > 0:
+                logger.info(f"Skipped {skipped} files with different shapes")
+
+        return filtered
+
+
+class VolumeAssembler:
+    """Assembles 3D volumes from 2D slices.
+    
+    Single Responsibility: Create 3D volumes from slice data.
+    """
+
+    def assemble_volume(
+        self,
+        slices_data: list[dict[str, Any]]
+    ) -> np.ndarray:
+        """Assemble slices into 3D volume.
+        
+        :param slices_data: Sorted list of slice dictionaries
+        :return: 3D numpy array
+        """
+        pixel_arrays = [item["pixel_array"] for item in slices_data]
+        return np.stack(pixel_arrays, axis=0)
+
+
+class MetadataExtractor:
+    """Extracts metadata from DICOM datasets.
+    
+    Single Responsibility: Extract and organize DICOM metadata.
+    """
+
+    def extract_basic_metadata(self, dataset: FileDataset) -> dict[str, Any]:
+        """Extract basic metadata from DICOM dataset.
+        
+        :param dataset: DICOM dataset
+        :return: Metadata dictionary
+        """
+        return {
+            "PatientName": str(getattr(dataset, "PatientName", "Unknown")),
+            "PatientID": str(getattr(dataset, "PatientID", "Unknown")),
+            "PatientBirthDate": str(getattr(dataset, "PatientBirthDate", "Unknown")),
+            "PatientSex": str(getattr(dataset, "PatientSex", "Unknown")),
+            "StudyDate": str(getattr(dataset, "StudyDate", "Unknown")),
+            "StudyTime": str(getattr(dataset, "StudyTime", "Unknown")),
+            "StudyDescription": str(getattr(dataset, "StudyDescription", "Unknown")),
+            "StudyInstanceUID": str(getattr(dataset, "StudyInstanceUID", "Unknown")),
+            "SeriesNumber": getattr(dataset, "SeriesNumber", "Unknown"),
+            "SeriesDescription": str(getattr(dataset, "SeriesDescription", "Unknown")),
+            "SeriesInstanceUID": str(getattr(dataset, "SeriesInstanceUID", "Unknown")),
+            "Modality": str(getattr(dataset, "Modality", "Unknown")),
+        }
+
+    def extract_image_metadata(self, dataset: FileDataset) -> dict[str, Any]:
+        """Extract image-specific metadata.
+        
+        :param dataset: DICOM dataset
+        :return: Metadata dictionary
+        """
+        return {
+            "InstanceNumber": getattr(dataset, "InstanceNumber", None),
+            "SliceLocation": getattr(dataset, "SliceLocation", None),
+            "ImagePositionPatient": getattr(dataset, "ImagePositionPatient", None),
+            "ImageOrientationPatient": getattr(dataset, "ImageOrientationPatient", None),
+            "PixelSpacing": getattr(dataset, "PixelSpacing", None),
+            "SliceThickness": getattr(dataset, "SliceThickness", None),
+            "Rows": getattr(dataset, "Rows", None),
+            "Columns": getattr(dataset, "Columns", None),
+        }
+
+    def extract_acquisition_metadata(self, dataset: FileDataset) -> dict[str, Any]:
+        """Extract acquisition parameters.
+        
+        :param dataset: DICOM dataset
+        :return: Metadata dictionary
+        """
+        return {
+            "EchoTime": getattr(dataset, "EchoTime", None),
+            "RepetitionTime": getattr(dataset, "RepetitionTime", None),
+            "FlipAngle": getattr(dataset, "FlipAngle", None),
+            "MagneticFieldStrength": getattr(dataset, "MagneticFieldStrength", None),
+        }
+
+    def extract_all_metadata(self, dataset: FileDataset) -> dict[str, Any]:
+        """Extract all metadata from DICOM dataset.
+        
+        :param dataset: DICOM dataset
+        :return: Complete metadata dictionary
+        """
+        metadata = {}
+        metadata.update(self.extract_basic_metadata(dataset))
+        metadata.update(self.extract_image_metadata(dataset))
+        metadata.update(self.extract_acquisition_metadata(dataset))
+        return metadata
+
+    def add_volume_metadata(
+        self,
+        metadata: dict[str, Any],
+        volume: np.ndarray,
+        num_slices: int,
+        directory: Path
+    ) -> dict[str, Any]:
+        """Add volume-specific metadata.
+        
+        :param metadata: Existing metadata dictionary
+        :param volume: 3D volume array
+        :param num_slices: Number of slices
+        :param directory: Source directory
+        :return: Updated metadata dictionary
+        """
+        metadata["NumSlices"] = num_slices
+        metadata["VolumeShape"] = volume.shape
+        metadata["DataType"] = str(volume.dtype)
+        metadata["Directory"] = str(directory)
+        return metadata
+
+
+class DirectoryResolver:
+    """Resolves DICOM directory paths.
+    
+    Single Responsibility: Handle directory path resolution.
+    """
+
+    def resolve_dicom_directory(self, directory: Path) -> Path:
+        """Resolve actual DICOM directory, checking for dicom subdirectory.
+        
+        :param directory: Base directory path
+        :return: Path to directory containing DICOM files
+        """
+        dicom_subdir = directory / "dicom"
+        if dicom_subdir.exists() and dicom_subdir.is_dir():
+            logger.info(f"Found dicom subdirectory: {dicom_subdir}")
+            return dicom_subdir
+        return directory
+
+
+class ParallelDicomLoader:
+    """Loads DICOM files in parallel.
+    
+    Single Responsibility: Coordinate parallel file loading.
+    """
+
+    def __init__(self, file_reader: DicomFileReaderProtocol, workers: int = 4) -> None:
+        """Initialize parallel loader.
+        
+        :param file_reader: File reader instance
+        :param workers: Number of parallel workers
+        """
+        self.file_reader = file_reader
+        self.workers = workers
+
+    def load_files(
+        self,
+        filepaths: list[Path]
+    ) -> list[dict[str, Any]]:
+        """Load multiple DICOM files in parallel.
+        
+        :param filepaths: List of file paths to load
+        :return: List of loaded slice dictionaries
+        """
+        slices_data = []
+
+        with ThreadPoolExecutor(max_workers=self.workers) as executor:
+            future_to_file = {
+                executor.submit(self.file_reader.read_file, filepath): filepath
+                for filepath in filepaths
+            }
+
+            for future in as_completed(future_to_file):
+                filepath = future_to_file[future]
+                dataset, pixel_array = future.result()
+
+                if dataset is not None and pixel_array is not None:
+                    slices_data.append({
+                        "dataset": dataset,
+                        "pixel_array": pixel_array,
+                        "filepath": filepath
+                    })
+
+        return slices_data
+
+
+class DicomSeriesLoader:
+    """Main DICOM series loader coordinating all components.
+    
+    Single Responsibility: Orchestrate the loading pipeline.
+    Open/Closed Principle: Can be extended by injecting different components.
+    Dependency Inversion: Depends on abstractions (protocols).
+    """
+
+    def __init__(
+        self,
+        file_reader: DicomFileReaderProtocol | None = None,
+        workers: int = 4
+    ) -> None:
+        """Initialize DICOM series loader.
+        
+        :param file_reader: File reader instance (uses default if None)
+        :param workers: Number of parallel workers
+        """
+        self.directory_resolver = DirectoryResolver()
+        self.file_reader = file_reader or DicomFileReader()
+        self.parallel_loader = ParallelDicomLoader(self.file_reader, workers)
+        self.sorter = DicomSeriesSorter()
+        self.shape_filter = ShapeFilter()
+        self.volume_assembler = VolumeAssembler()
+        self.metadata_extractor = MetadataExtractor()
+
+    def load_series(
+        self,
+        directory: Path,
+        verbose: bool = True
+    ) -> tuple[np.ndarray | None, dict[str, Any]]:
+        """Load DICOM series from directory.
+        
+        :param directory: Path to directory containing DICOM files
+        :param verbose: Whether to print progress information
+        :return: Tuple of (3D numpy array, metadata dict)
+        """
+        directory = Path(directory)
+
+        if not directory.exists():
+            logger.error(f"Directory does not exist: {directory}")
+            return None, {}
+
+        directory = self.directory_resolver.resolve_dicom_directory(directory)
+
+        filepaths = [f for f in directory.iterdir() if f.is_file()]
+        if not filepaths:
+            logger.error(f"No files found in {directory}")
+            return None, {}
+
+        if verbose:
+            logger.info(f"Found {len(filepaths)} files in {directory.name}")
+            logger.info(f"Loading with {self.parallel_loader.workers} parallel workers...")
+
+        slices_data = self.parallel_loader.load_files(filepaths)
+
+        if not slices_data:
+            logger.error(f"No valid DICOM files loaded from {directory}")
+            return None, {}
+
+        if verbose:
+            logger.info(f"Successfully loaded {len(slices_data)} DICOM files")
+
+        slices_data = self.sorter.sort_slices(slices_data)
+        slices_data = self.shape_filter.apply_shape_filtering(slices_data, verbose)
+
+        if not slices_data:
+            logger.error("No slices remaining after filtering")
+            return None, {}
+
+        volume = self.volume_assembler.assemble_volume(slices_data)
+        
+        first_dataset = slices_data[0]["dataset"]
+        metadata = self.metadata_extractor.extract_all_metadata(first_dataset)
+        metadata = self.metadata_extractor.add_volume_metadata(
+            metadata, volume, len(slices_data), directory
+        )
+
+        if verbose:
+            logger.info(f"Created 3D volume with shape: {volume.shape}")
+            logger.info(f"Data type: {volume.dtype}")
+
+        return volume, metadata
+
+
+def load_dicom_series_parallel(
+    directory: Path,
+    workers: int = 4,
+    verbose: bool = True
+) -> tuple[np.ndarray | None, dict[str, Any]]:
+    """Load DICOM series using refactored loader (backward compatible API).
+    
+    :param directory: Path to directory containing DICOM files
+    :param workers: Number of parallel workers
+    :param verbose: Whether to print progress information
+    :return: Tuple of (3D numpy array, metadata dict)
+    """
+    loader = DicomSeriesLoader(workers=workers)
+    return loader.load_series(directory, verbose)
+
+
+def load_single_dicom(filepath: Path) -> tuple[FileDataset | None, np.ndarray | None]:
+    """Load a single DICOM file (backward compatible API).
+    
+    :param filepath: Path to the DICOM file
+    :return: Tuple of (pydicom dataset, pixel array) or (None, None) if loading fails
+    """
+    reader = DicomFileReader()
+    return reader.read_file(filepath)
+
+
+def resolve_dicom_directory(directory: Path) -> Path:
+    """Resolve DICOM directory (backward compatible API).
     
     :param directory: Base directory path
     :return: Path to directory containing DICOM files
     """
-    dicom_subdir = directory / "dicom"
-    if dicom_subdir.exists() and dicom_subdir.is_dir():
-        logger.info(f"Found dicom subdirectory, using: {dicom_subdir}")
-        return dicom_subdir
-    return directory
+    resolver = DirectoryResolver()
+    return resolver.resolve_dicom_directory(directory)
 
 
-def load_single_dicom(filepath: Path) -> tuple[FileDataset | None, np.ndarray | None]:
-    """Load a single DICOM file and return the dataset and pixel array.
-
-    :param filepath: Path to the DICOM file
-    :return: Tuple of (pydicom dataset, pixel array) or (None, None) if loading fails
-    """
-    try:
-        ds = pydicom.dcmread(str(filepath))
-        pixel_array = ds.pixel_array
-        return ds, pixel_array
-    except Exception as e:
-        print(f"[FAIL] Error loading {filepath.name}: {e}")
-        return None, None
-
-
-def extract_metadata(ds: FileDataset) -> dict[str, Any]:
-    """Extract key metadata from a DICOM dataset.
-
-    :param ds: pydicom FileDataset
-    :return: Dictionary containing extracted metadata
-    """
-    metadata = {}
-
-    # Patient information
-    metadata["PatientName"] = str(getattr(ds, "PatientName", "Unknown"))
-    metadata["PatientID"] = str(getattr(ds, "PatientID", "Unknown"))
-    metadata["PatientBirthDate"] = str(getattr(ds, "PatientBirthDate", "Unknown"))
-    metadata["PatientSex"] = str(getattr(ds, "PatientSex", "Unknown"))
-
-    # Study information
-    metadata["StudyDate"] = str(getattr(ds, "StudyDate", "Unknown"))
-    metadata["StudyTime"] = str(getattr(ds, "StudyTime", "Unknown"))
-    metadata["StudyDescription"] = str(getattr(ds, "StudyDescription", "Unknown"))
-    metadata["StudyInstanceUID"] = str(getattr(ds, "StudyInstanceUID", "Unknown"))
-
-    # Series information
-    metadata["SeriesNumber"] = getattr(ds, "SeriesNumber", "Unknown")
-    metadata["SeriesDescription"] = str(getattr(ds, "SeriesDescription", "Unknown"))
-    metadata["SeriesInstanceUID"] = str(getattr(ds, "SeriesInstanceUID", "Unknown"))
-    metadata["Modality"] = str(getattr(ds, "Modality", "Unknown"))
-
-    # Image information
-    metadata["InstanceNumber"] = getattr(ds, "InstanceNumber", None)
-    metadata["SliceLocation"] = getattr(ds, "SliceLocation", None)
-    metadata["ImagePositionPatient"] = getattr(ds, "ImagePositionPatient", None)
-    metadata["ImageOrientationPatient"] = getattr(ds, "ImageOrientationPatient", None)
-    metadata["PixelSpacing"] = getattr(ds, "PixelSpacing", None)
-    metadata["SliceThickness"] = getattr(ds, "SliceThickness", None)
-    metadata["Rows"] = getattr(ds, "Rows", None)
-    metadata["Columns"] = getattr(ds, "Columns", None)
-
-    # Acquisition parameters
-    metadata["EchoTime"] = getattr(ds, "EchoTime", None)
-    metadata["RepetitionTime"] = getattr(ds, "RepetitionTime", None)
-    metadata["FlipAngle"] = getattr(ds, "FlipAngle", None)
-    metadata["MagneticFieldStrength"] = getattr(ds, "MagneticFieldStrength", None)
-
-    return metadata
-
-
-def load_dicom_series_parallel(
-    directory: Path, workers: int = 4, verbose: bool = True
-) -> tuple[np.ndarray | None, dict[str, Any]]:
-    """Load a DICOM series from a directory using parallel processing.
+def extract_metadata(dataset: FileDataset) -> dict[str, Any]:
+    """Extract metadata from DICOM dataset (backward compatible API).
     
-    Automatically looks for DICOM files in a 'dicom' subdirectory if it exists,
-    otherwise loads from the specified directory.
-
-    :param directory: Path to directory containing DICOM files (or containing a dicom/ subdirectory)
-    :param workers: Number of parallel workers for loading
-    :param verbose: Whether to print progress information
-    :return: Tuple of (3D numpy array, metadata dict) or (None, {}) if loading fails
+    :param dataset: DICOM dataset
+    :return: Metadata dictionary
     """
-    directory = Path(directory)
-
-    if not directory.exists():
-        print(f"[FAIL] Directory does not exist: {directory}")
-        return None, {}
-    
-    # Check for dicom subdirectory
-    directory = resolve_dicom_directory(directory)
-
-    # Find all files in directory (DICOM files may not have extensions)
-    all_files = [f for f in directory.iterdir() if f.is_file()]
-
-    if not all_files:
-        print(f"[FAIL] No files found in {directory}")
-        return None, {}
-
-    if verbose:
-        print(f"[OK] Found {len(all_files)} files in {directory.name}")
-        print(f"[OK] Loading with {workers} parallel workers...")
-
-    # Load files in parallel
-    slices_data = []
-
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        # Submit all tasks
-        future_to_file = {
-            executor.submit(load_single_dicom, filepath): filepath
-            for filepath in all_files
-        }
-
-        # Collect results as they complete
-        for future in as_completed(future_to_file):
-            filepath = future_to_file[future]
-            ds, pixel_array = future.result()
-
-            if ds is not None and pixel_array is not None:
-                slices_data.append(
-                    {"dataset": ds, "pixel_array": pixel_array, "filepath": filepath}
-                )
-
-    if not slices_data:
-        print(f"[FAIL] No valid DICOM files loaded from {directory}")
-        return None, {}
-
-    if verbose:
-        print(f"[OK] Successfully loaded {len(slices_data)} DICOM files")
-
-    # Sort slices by Instance Number or Slice Location
-    def get_sort_key(item: dict) -> float:
-        ds = item["dataset"]
-        # Try Instance Number first
-        if hasattr(ds, "InstanceNumber") and ds.InstanceNumber is not None:
-            return float(ds.InstanceNumber)
-        # Try Slice Location
-        if hasattr(ds, "SliceLocation") and ds.SliceLocation is not None:
-            return float(ds.SliceLocation)
-        # Try Image Position Patient (Z coordinate)
-        if hasattr(ds, "ImagePositionPatient") and ds.ImagePositionPatient is not None:
-            return float(ds.ImagePositionPatient[2])
-        # Default to 0 if no sorting info available
-        return 0.0
-
-    slices_data.sort(key=get_sort_key)
-
-    # Check shapes and filter to most common shape
-    shapes = [item["pixel_array"].shape for item in slices_data]
-    unique_shapes = {}
-    for shape in shapes:
-        unique_shapes[shape] = unique_shapes.get(shape, 0) + 1
-
-    if len(unique_shapes) > 1:
-        # Multiple shapes found, use the most common one
-        most_common_shape = max(unique_shapes.items(), key=lambda x: x[1])[0]
-        if verbose:
-            print(f"[WARN] Found {len(unique_shapes)} different image shapes:")
-            for shape, count in sorted(unique_shapes.items(), key=lambda x: -x[1]):
-                print(f"       {shape}: {count} files")
-            print(f"[WARN] Using most common shape: {most_common_shape}")
-
-        # Filter to only include slices with the most common shape
-        filtered_slices = [
-            item
-            for item in slices_data
-            if item["pixel_array"].shape == most_common_shape
-        ]
-
-        if verbose:
-            skipped_count = len(slices_data) - len(filtered_slices)
-            if skipped_count > 0:
-                print(f"[WARN] Skipping {skipped_count} files with different shapes")
-
-        slices_data = filtered_slices
-
-    # Stack into 3D array
-    pixel_arrays = [item["pixel_array"] for item in slices_data]
-    volume = np.stack(pixel_arrays, axis=0)
-
-    # Extract metadata from first slice (representative of series)
-    first_ds = slices_data[0]["dataset"]
-    metadata = extract_metadata(first_ds)
-
-    # Add series-level information
-    metadata["NumSlices"] = len(slices_data)
-    metadata["VolumeShape"] = volume.shape
-    metadata["DataType"] = str(volume.dtype)
-    metadata["Directory"] = str(directory)
-
-    if verbose:
-        print(f"[OK] Created 3D volume with shape: {volume.shape}")
-        print(f"[OK] Data type: {volume.dtype}")
-
-    return volume, metadata
+    extractor = MetadataExtractor()
+    return extractor.extract_all_metadata(dataset)
 
 
 def print_metadata(metadata: dict[str, Any], title: str = "DICOM Metadata") -> None:
-    """Print metadata in a formatted way.
-
-    :param metadata: Dictionary of metadata to print
-    :param title: Title for the metadata section
+    """Print metadata in formatted way.
+    
+    :param metadata: Metadata dictionary
+    :param title: Title for metadata section
     """
     logger.info(f"\n{'=' * 60}")
     logger.info(f"{title}")
@@ -260,3 +521,4 @@ def print_metadata(metadata: dict[str, Any], title: str = "DICOM Metadata") -> N
     )
 
     logger.info(f"\n{'=' * 60}\n")
+

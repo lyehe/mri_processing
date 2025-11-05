@@ -228,7 +228,7 @@ def load_and_align_series(
             logger.info(f"  Scale: {scale}")
             logger.info(f"  Translation: {translation}")
             if apply_rotation:
-                logger.info(f"  Rotated to RAS orientation")
+                logger.info("  Rotated to RAS orientation")
             logger.info("-" * 80)
     
     if verbose:

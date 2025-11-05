@@ -267,6 +267,41 @@ With this clean architecture, future additions become easier:
 5. **Tests**: Add `tests/` directory with unit/integration tests
 6. **API**: Add `api/` layer for REST/GraphQL endpoints
 
+## SOLID Principles Refactoring
+
+The codebase has been refactored to follow SOLID principles for improved maintainability and extensibility:
+
+### Refactored Components
+
+1. **Clipping Plane Widget** - Split into 6 focused classes following SRP
+2. **DICOM Loader** - Modular pipeline with 8 specialized components
+3. **Mesh Extraction** - Strategy pattern for thresholds and visualization (OCP)
+
+### Key Improvements
+
+- **Single Responsibility**: Each class has one clear purpose
+- **Open/Closed**: Extend via strategies without modifying existing code
+- **Dependency Inversion**: Components depend on abstractions (protocols)
+- **Better Testability**: Components can be tested in isolation
+- **Greater Extensibility**: Add features without breaking changes
+
+### Documentation
+
+- **Full Guide**: [`docs/SOLID_REFACTORING.md`](SOLID_REFACTORING.md) - Complete refactoring documentation
+- **Quick Reference**: [`docs/SOLID_QUICK_REFERENCE.md`](SOLID_QUICK_REFERENCE.md) - Developer quick guide
+
+### Backward Compatibility
+
+All refactored components maintain backward compatibility with the original API.
+
+```python
+# Original API still works
+from mri_processing.loaders.dicom_loader import load_dicom_series_parallel
+
+# New modular API also available
+from mri_processing.loaders.dicom_loader_refactored import DicomSeriesLoader
+```
+
 ## Summary
 
 The reorganized codebase provides:
@@ -277,4 +312,7 @@ The reorganized codebase provides:
 - ✅ Easy to test and maintain
 - ✅ Follows Python best practices
 - ✅ Extensible architecture
+- ✅ **SOLID principles applied throughout**
+- ✅ **Strategy patterns for extensibility**
+- ✅ **Protocol-based abstractions for flexibility**
 

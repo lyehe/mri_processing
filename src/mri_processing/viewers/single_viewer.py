@@ -22,7 +22,7 @@ def view_single_series(
     :param workers: Number of parallel workers for loading
     :param show_metadata: Whether to print metadata to console
     """
-    logger.info(f"\nStarting DICOM viewer...")
+    logger.info("\nStarting DICOM viewer...")
     logger.info(f"Data directory: {data_dir}")
 
     # Load DICOM series
@@ -41,7 +41,7 @@ def view_single_series(
         print_metadata(metadata, title=f"DICOM Metadata - {data_dir.name}")
 
     # Create napari viewer
-    logger.info(f"Launching napari viewer...")
+    logger.info("Launching napari viewer...")
     viewer = napari.Viewer()
 
     # Add image layer

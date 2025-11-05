@@ -22,7 +22,7 @@ def view_multiple_series(
     :param workers: Number of parallel workers for loading
     :param show_metadata: Whether to print metadata to console
     """
-    logger.info(f"\nStarting multi-series DICOM viewer...")
+    logger.info("\nStarting multi-series DICOM viewer...")
     logger.info(f"Loading {len(data_dirs)} series...")
 
     # Create napari viewer first
